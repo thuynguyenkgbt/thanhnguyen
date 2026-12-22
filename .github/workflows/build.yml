@@ -1,0 +1,926 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Tao du an Android
+        run: |
+          mkdir -p src/main/java/com/iptvpro
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "iptvpro"
+          EOF
+
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2"
+              id("org.jetbrains.kotlin.android") version "1.9.24"
+          }
+          android {
+              namespace = "com.iptvpro"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.iptvpro.player"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.media3:media3-exoplayer:1.3.1")
+              implementation("androidx.media3:media3-exoplayer-hls:1.3.1")
+              implementation("androidx.media3:media3-exoplayer-dash:1.3.1")
+              implementation("androidx.media3:media3-datasource:1.3.1")
+              implementation("androidx.media3:media3-ui:1.3.1")
+              implementation("androidx.media3:media3-session:1.3.1")
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          kotlin.code.style=official
+          EOF
+
+          cat > src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <application
+                  android:label="IPTV PRO"
+                  android:usesCleartextTraffic="true"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:screenOrientation="fullSensor"
+                      android:supportsPictureInPicture="true"
+                      android:resizeableActivity="true"
+                      android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|density|uiMode">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".PlaybackService"
+                      android:foregroundServiceType="mediaPlayback"
+                      android:exported="false" />
+              </application>
+          </manifest>
+          EOF
+
+          cat > src/main/java/com/iptvpro/PlaybackService.kt <<'EOF'
+          package com.iptvpro
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.os.Build
+          import android.os.IBinder
+          import android.util.Base64
+          import androidx.core.app.NotificationCompat
+          import androidx.media3.common.C
+          import androidx.media3.common.MediaItem
+          import androidx.media3.common.PlaybackException
+          import androidx.media3.common.Player
+          import androidx.media3.common.util.UnstableApi
+          import androidx.media3.datasource.DefaultHttpDataSource
+          import androidx.media3.datasource.HttpDataSource
+          import androidx.media3.exoplayer.DefaultLoadControl
+          import androidx.media3.exoplayer.ExoPlayer
+          import androidx.media3.exoplayer.dash.DashMediaSource
+          import androidx.media3.exoplayer.drm.DefaultDrmSessionManager
+          import androidx.media3.exoplayer.drm.FrameworkMediaDrm
+          import androidx.media3.exoplayer.drm.LocalMediaDrmCallback
+          import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+          import androidx.media3.exoplayer.source.MediaSource
+          import androidx.media3.session.MediaSession
+          import androidx.media3.session.MediaStyleNotificationHelper
+
+          @UnstableApi
+          class PlaybackService : Service() {
+
+              companion object {
+                  const val ACTION_PLAY = "com.iptvpro.action.PLAY"
+                  const val ACTION_TOGGLE = "com.iptvpro.action.TOGGLE"
+                  const val ACTION_STOP = "com.iptvpro.action.STOP"
+                  const val EXTRA_NAME = "name"
+                  const val EXTRA_URL = "url"
+                  const val EXTRA_REF = "ref"
+                  const val EXTRA_UA = "ua"
+                  const val EXTRA_KEY = "key"
+                  const val CHANNEL_ID = "iptv_playback"
+                  const val NOTIF_ID = 1001
+
+                  var player: ExoPlayer? = null
+                      private set
+                  var mediaSession: MediaSession? = null
+                      private set
+                  var currentTitle: String = ""
+                      private set
+                  var onError: ((String) -> Unit)? = null
+                  var onStateChanged: ((Boolean) -> Unit)? = null
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  createChannel()
+              }
+
+              private fun createChannel() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                      if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+                          val ch = NotificationChannel(
+                              CHANNEL_ID,
+                              "Phát nhạc IPTV",
+                              NotificationManager.IMPORTANCE_LOW
+                          )
+                          ch.setShowBadge(false)
+                          nm.createNotificationChannel(ch)
+                      }
+                  }
+              }
+
+              private fun buildNotification(playing: Boolean): Notification {
+                  val open = Intent(this, MainActivity::class.java).apply {
+                      flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                  }
+                  val piOpen = PendingIntent.getActivity(
+                      this, 0, open,
+                      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                  )
+                  val toggleIntent = Intent(this, PlaybackService::class.java).apply {
+                      action = ACTION_TOGGLE
+                  }
+                  val piToggle = PendingIntent.getService(
+                      this, 1, toggleIntent,
+                      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                  )
+                  val stopIntent = Intent(this, PlaybackService::class.java).apply {
+                      action = ACTION_STOP
+                  }
+                  val piStop = PendingIntent.getService(
+                      this, 2, stopIntent,
+                      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                  )
+                  val btnToggle = if (playing) android.R.drawable.ic_media_pause
+                  else android.R.drawable.ic_media_play
+                  val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+                      .setContentTitle(currentTitle.ifBlank { "IPTV PRO" })
+                      .setContentText(if (playing) "Đang phát..." else "Đã tạm dừng")
+                      .setSmallIcon(android.R.drawable.ic_media_play)
+                      .setContentIntent(piOpen)
+                      .setOngoing(playing)
+                      .setOnlyAlertOnce(true)
+                      .addAction(btnToggle, if (playing) "Pause" else "Play", piToggle)
+                      .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", piStop)
+                  mediaSession?.let {
+                      builder.setStyle(MediaStyleNotificationHelper.MediaStyle(it))
+                  }
+                  return builder.build()
+              }
+
+              private fun startForegroundNow(playing: Boolean) {
+                  val notif = buildNotification(playing)
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                      startForeground(
+                          NOTIF_ID,
+                          notif,
+                          android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                      )
+                  } else {
+                      startForeground(NOTIF_ID, notif)
+                  }
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  when (intent?.action) {
+                      ACTION_PLAY -> {
+                          val url = intent.getStringExtra(EXTRA_URL) ?: return START_NOT_STICKY
+                          val name = intent.getStringExtra(EXTRA_NAME) ?: ""
+                          val ref = intent.getStringExtra(EXTRA_REF)
+                          val ua = intent.getStringExtra(EXTRA_UA)
+                          val key = intent.getStringExtra(EXTRA_KEY)
+                          currentTitle = name
+                          playInternal(name, url, ref, ua, key)
+                      }
+                      ACTION_TOGGLE -> {
+                          val p = player ?: return START_NOT_STICKY
+                          if (p.isPlaying) p.pause() else p.play()
+                          updateNotification()
+                      }
+                      ACTION_STOP -> {
+                          stopPlayback()
+                      }
+                  }
+                  return START_STICKY
+              }
+
+              private fun playInternal(
+                  name: String,
+                  url: String,
+                  ref: String?,
+                  ua: String?,
+                  key: String?
+              ) {
+                  val p = player ?: ExoPlayer.Builder(this)
+                      .setLoadControl(
+                          DefaultLoadControl.Builder()
+                              .setBufferDurationsMs(20000, 60000, 2500, 5000)
+                              .build()
+                      )
+                      .build()
+                      .also { player = it }
+
+                  if (mediaSession == null) {
+                      mediaSession = MediaSession.Builder(this, p).build()
+                  }
+
+                  p.clearMediaItems()
+                  p.removeListener(stateListener)
+                  p.addListener(stateListener)
+
+                  val headers = HashMap<String, String>()
+                  if (ref != null) headers["Referer"] = ref
+                  val userAgent = ua ?: "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
+                  val http = DefaultHttpDataSource.Factory()
+                      .setAllowCrossProtocolRedirects(true)
+                      .setConnectTimeoutMs(15000)
+                      .setReadTimeoutMs(20000)
+                      .setUserAgent(userAgent)
+                      .setDefaultRequestProperties(headers)
+
+                  val isDash = url.contains(".mpd", ignoreCase = true) ||
+                          url.contains("type=dash", ignoreCase = true)
+                  val source: MediaSource = try {
+                      if (isDash) {
+                          DashMediaSource.Factory(http).createMediaSource(MediaItem.fromUri(url))
+                      } else {
+                          DefaultMediaSourceFactory(http).createMediaSource(MediaItem.fromUri(url))
+                      }
+                  } catch (e: Exception) {
+                      DefaultMediaSourceFactory(http).createMediaSource(MediaItem.fromUri(url))
+                  }
+
+                  if (key != null) {
+                      if (key.contains("http")) {
+                          val licUrl = key.substringBefore("|").trim()
+                          val item = MediaItem.Builder()
+                              .setUri(url)
+                              .setMimeType("application/dash+xml")
+                              .setDrmConfiguration(
+                                  MediaItem.DrmConfiguration.Builder(C.WIDEVINE_UUID)
+                                      .setLicenseUri(licUrl)
+                                      .build()
+                              )
+                              .build()
+                          p.setMediaSource(DefaultMediaSourceFactory(http).createMediaSource(item))
+                      } else if (key.contains(":")) {
+                          val kid = key.substringBefore(":")
+                          val k = key.substringAfter(":")
+                          val b64Kid = Base64.encodeToString(
+                              kid.chunked(2).map { it.toInt(16).toByte() }.toByteArray(),
+                              Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP
+                          )
+                          val b64K = Base64.encodeToString(
+                              k.chunked(2).map { it.toInt(16).toByte() }.toByteArray(),
+                              Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP
+                          )
+                          val keyJson = "{\"keys\":[{\"kty\":\"oct\",\"k\":\"$b64K\",\"kid\":\"$b64Kid\"}],\"type\":\"temporary\"}".toByteArray()
+                          val drmCb = LocalMediaDrmCallback(keyJson)
+                          val drmMgr = DefaultDrmSessionManager.Builder()
+                              .setUuidAndExoMediaDrmProvider(C.CLEARKEY_UUID, FrameworkMediaDrm.DEFAULT_PROVIDER)
+                              .build(drmCb)
+                          val item = MediaItem.Builder()
+                              .setUri(url)
+                              .setMimeType("application/dash+xml")
+                              .build()
+                          val msf = DefaultMediaSourceFactory(http)
+                          msf.setDrmSessionManagerProvider { drmMgr }
+                          p.setMediaSource(msf.createMediaSource(item))
+                      } else {
+                          p.setMediaSource(source)
+                      }
+                  } else {
+                      p.setMediaSource(source)
+                  }
+
+                  p.prepare()
+                  p.playWhenReady = true
+                  startForegroundNow(true)
+              }
+
+              private val stateListener = object : Player.Listener {
+                  override fun onPlayerError(error: PlaybackException) {
+                      val code = (error.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
+                      val msg = "Không phát được: " + error.errorCodeName +
+                              (if (code != null) " (HTTP $code)" else "")
+                      onError?.invoke(msg)
+                  }
+
+                  override fun onPlaybackStateChanged(playbackState: Int) {
+                      when (playbackState) {
+                          Player.STATE_READY -> {
+                              onStateChanged?.invoke(true)
+                              updateNotification()
+                          }
+                          Player.STATE_ENDED -> {
+                              onStateChanged?.invoke(false)
+                              updateNotification()
+                          }
+                          Player.STATE_BUFFERING -> {
+                              updateNotification()
+                          }
+                          else -> {}
+                      }
+                  }
+              }
+
+              private fun updateNotification() {
+                  val p = player ?: return
+                  val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                  nm.notify(NOTIF_ID, buildNotification(p.isPlaying))
+              }
+
+              fun stopPlayback() {
+                  player?.release()
+                  player = null
+                  mediaSession?.release()
+                  mediaSession = null
+                  onStateChanged?.invoke(false)
+                  stopForeground(STOP_FOREGROUND_REMOVE)
+                  stopSelf()
+              }
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  mediaSession?.release()
+                  mediaSession = null
+                  player?.release()
+                  player = null
+              }
+          }
+          EOF
+
+          cat > src/main/java/com/iptvpro/MainActivity.kt <<'EOF'
+          package com.iptvpro
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.app.PictureInPictureParams
+          import android.content.ComponentName
+          import android.content.Context
+          import android.content.Intent
+          import android.content.ServiceConnection
+          import android.content.res.Configuration
+          import android.graphics.Color
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.IBinder
+          import android.text.Editable
+          import android.text.TextWatcher
+          import android.util.Rational
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.view.WindowManager
+          import android.widget.ArrayAdapter
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.FrameLayout
+          import android.widget.HorizontalScrollView
+          import android.widget.LinearLayout
+          import android.widget.ListView
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.core.view.WindowCompat
+          import androidx.core.view.WindowInsetsCompat
+          import androidx.core.view.WindowInsetsControllerCompat
+          import androidx.media3.common.util.UnstableApi
+          import androidx.media3.ui.AspectRatioFrameLayout
+          import androidx.media3.ui.PlayerView
+          import java.net.HttpURLConnection
+          import java.net.URL
+
+          data class Ch(val name: String, val group: String, val url: String, val ref: String?, val ua: String?, val key: String? = null, val lic: String? = null)
+
+          fun parseM3u(t: String): List<Ch> {
+              val out = ArrayList<Ch>()
+              var name = ""
+              var group = "Khác"
+              var ref: String? = null
+              var ua: String? = null
+              var lic: String? = null
+              var key: String? = null
+              var open = false
+              val t2 = t.replace(" #KODIPROP:", "\n#KODIPROP:").replace(" #EXTVLCOPT:", "\n#EXTVLCOPT:").replace(" https://", "\nhttps://").replace(" http://", "\nhttp://")
+              for (raw in t2.lines()) {
+                  val s = raw.trim()
+                  if (s.startsWith("#EXTINF")) {
+                      name = s.substringAfterLast(",").trim()
+                      val g = Regex("group-title=\"([^\"]*)\"").find(s)
+                      val gv = g?.groupValues?.get(1) ?: ""
+                      group = if (gv.isBlank()) "Khác" else gv
+                      ref = null
+                      ua = null
+                      key = null
+                      lic = null
+                      open = true
+                  } else if (open && s.startsWith("#EXTVLCOPT:")) {
+                      val kv = s.removePrefix("#EXTVLCOPT:")
+                      val i = kv.indexOf('=')
+                      if (i > 0) {
+                          val k = kv.substring(0, i).trim().lowercase()
+                          val v = kv.substring(i + 1).trim()
+                          if (k == "http-referrer" || k == "http-referer") ref = v
+                          else if (k == "http-user-agent") ua = v
+                      }
+                  } else if (open && s.startsWith("#KODIPROP:")) {
+                      val kv = s.removePrefix("#KODIPROP:")
+                      if (kv.contains("license_type")) lic = kv.substringAfter("=").trim()
+                      if (kv.contains("license_key")) key = kv.substringAfter("license_key=").trim()
+                  } else if (s.startsWith("http://") || s.startsWith("https://")) {
+                      out.add(
+                          Ch(
+                              if (open && name.isNotBlank()) name else s,
+                              if (open) group else "Khác",
+                              s,
+                              if (open) ref else null,
+                              if (open) ua else null,
+                              if (open) key else null,
+                              if (open) lic else null
+                          )
+                      )
+                      open = false
+                      ref = null
+                      ua = null
+                      lic = null
+                      key = null
+                  }
+              }
+              return out
+          }
+
+          @OptIn(UnstableApi::class)
+          class MainActivity : Activity() {
+              private var all: List<Ch> = emptyList()
+              private var shown: List<Ch> = emptyList()
+              private var grp = "Tất cả"
+              private var q = ""
+              private var cur = 0
+              private var mode = 2
+              private lateinit var listBox: LinearLayout
+              private lateinit var chips: LinearLayout
+              private lateinit var lv: ListView
+              private lateinit var box: FrameLayout
+              private lateinit var pv: PlayerView
+              private lateinit var titleTv: TextView
+              private lateinit var msgTv: TextView
+              private lateinit var fitBtn: Button
+              private lateinit var topBar: LinearLayout
+              private val modes = intArrayOf(
+                  AspectRatioFrameLayout.RESIZE_MODE_FIT,
+                  AspectRatioFrameLayout.RESIZE_MODE_ZOOM,
+                  AspectRatioFrameLayout.RESIZE_MODE_FILL
+              )
+              private val modeNames = arrayOf("Vừa khung", "Fill", "Stretch")
+
+              private var bound = false
+              private val conn = object : ServiceConnection {
+                  override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+                      bound = true
+                      PlaybackService.player?.let { pv.player = it }
+                  }
+                  override fun onServiceDisconnected(name: ComponentName?) {
+                      bound = false
+                      pv.player = null
+                  }
+              }
+
+              private fun dp(n: Int): Int = (n * resources.displayMetrics.density).toInt()
+
+              private fun btn(t: String, f: () -> Unit): Button {
+                  val b = Button(this)
+                  b.text = t
+                  b.isAllCaps = false
+                  b.setTextColor(Color.WHITE)
+                  b.textSize = 14f
+                  b.setPadding(dp(16), dp(10), dp(16), dp(10))
+                  val d = android.graphics.drawable.GradientDrawable()
+                  d.cornerRadius = dp(24).toFloat()
+                  d.setColor(Color.parseColor("#232323"))
+                  d.setStroke(dp(1), Color.parseColor("#3A3A3A"))
+                  b.background = d
+                  b.setOnClickListener { f() }
+                  return b
+              }
+
+              private fun toast(t: String) {
+                  Toast.makeText(this, t, Toast.LENGTH_LONG).show()
+              }
+
+              override fun onCreate(s: Bundle?) {
+                  super.onCreate(s)
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      setPictureInPictureParams(
+                          PictureInPictureParams.Builder()
+                              .setAspectRatio(Rational(16, 9))
+                              .setAutoEnterEnabled(false)
+                              .build()
+                      )
+                  }
+                  window.addFlags(WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS)
+                  window.attributes.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                  val root = FrameLayout(this)
+                  root.setBackgroundColor(Color.BLACK)
+                  val mp = ViewGroup.LayoutParams.MATCH_PARENT
+                  val wc = ViewGroup.LayoutParams.WRAP_CONTENT
+
+                  listBox = LinearLayout(this)
+                  listBox.orientation = LinearLayout.VERTICAL
+                  listBox.setPadding(dp(12), dp(36), dp(12), dp(8))
+                  val top = LinearLayout(this)
+                  top.gravity = Gravity.CENTER_VERTICAL
+                  val h1 = TextView(this)
+                  h1.text = "📺 IPTV PRO"
+                  h1.textSize = 22f
+                  h1.setTextColor(Color.WHITE)
+                  top.addView(h1, LinearLayout.LayoutParams(0, wc, 1f))
+                  top.addView(btn("💾 Lưu DS") { saveList() })
+                  top.addView(btn("🗑 Xóa DS") { delList() })
+                  top.addView(btn("Nạp M3U") { loadDialog() })
+                  listBox.addView(top)
+
+                  val hs = HorizontalScrollView(this)
+                  chips = LinearLayout(this)
+                  hs.addView(chips)
+                  listBox.addView(hs)
+
+                  val sv = EditText(this)
+                  sv.hint = "Tìm kênh..."
+                  sv.setTextColor(Color.WHITE)
+                  sv.setHintTextColor(Color.GRAY)
+                  sv.isSingleLine = true
+                  sv.addTextChangedListener(object : TextWatcher {
+                      override fun afterTextChanged(e: Editable?) {
+                          q = (e?.toString() ?: "").lowercase()
+                          refresh()
+                      }
+                      override fun beforeTextChanged(x: CharSequence?, a: Int, b: Int, c: Int) {}
+                      override fun onTextChanged(x: CharSequence?, a: Int, b: Int, c: Int) {}
+                  })
+                  listBox.addView(sv)
+
+                  lv = ListView(this)
+                  lv.setOnItemClickListener { _, _, i, _ -> play(i) }
+                  listBox.addView(lv, LinearLayout.LayoutParams(mp, 0, 1f))
+                  root.addView(listBox, FrameLayout.LayoutParams(mp, mp))
+
+                  box = FrameLayout(this)
+                  box.setBackgroundColor(Color.BLACK)
+                  box.visibility = View.GONE
+                  pv = PlayerView(this)
+                  pv.useController = true
+                  pv.resizeMode = modes[mode]
+                  box.addView(pv, FrameLayout.LayoutParams(mp, mp))
+
+                  topBar = LinearLayout(this)
+                  topBar.gravity = Gravity.CENTER_VERTICAL
+                  topBar.setBackgroundColor(0x88000000.toInt())
+                  topBar.addView(btn("✕") { closePlayer() })
+                  titleTv = TextView(this)
+                  titleTv.setTextColor(Color.WHITE)
+                  titleTv.maxLines = 1
+                  topBar.addView(titleTv, LinearLayout.LayoutParams(0, wc, 1f))
+                  topBar.addView(btn("⏮") { if (shown.isNotEmpty()) play((cur - 1 + shown.size) % shown.size) })
+                  topBar.addView(btn("⏭") { if (shown.isNotEmpty()) play((cur + 1) % shown.size) })
+                  fitBtn = btn(modeNames[2]) {
+                      mode = (mode + 1) % 3
+                      pv.resizeMode = modes[mode]
+                      fitBtn.text = modeNames[mode]
+                  }
+                  topBar.addView(fitBtn)
+                  box.addView(topBar, FrameLayout.LayoutParams(mp, wc, Gravity.TOP))
+
+                  pv.setOnTouchListener { _, _ ->
+                      topBar.visibility = if (topBar.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+                      false
+                  }
+
+                  msgTv = TextView(this)
+                  msgTv.setTextColor(Color.WHITE)
+                  msgTv.setBackgroundColor(0xCCB3261E.toInt())
+                  msgTv.setPadding(dp(12), dp(8), dp(12), dp(8))
+                  msgTv.visibility = View.GONE
+                  box.addView(msgTv, FrameLayout.LayoutParams(mp, wc, Gravity.BOTTOM))
+                  root.addView(box, FrameLayout.LayoutParams(mp, mp))
+                  setContentView(root)
+
+                  val saved = getSharedPreferences("p", 0).getString("m3u", null)
+                  if (saved != null) {
+                      Thread {
+                          val parsed = parseM3u(saved)
+                          runOnUiThread {
+                              all = parsed
+                              refresh()
+                          }
+                      }.start()
+                  } else {
+                      refresh()
+                  }
+
+                  PlaybackService.onError = { msg ->
+                      runOnUiThread {
+                          msgTv.text = msg
+                          msgTv.visibility = View.VISIBLE
+                      }
+                  }
+                  PlaybackService.onStateChanged = { playing ->
+                      runOnUiThread {
+                          if (playing) msgTv.visibility = View.GONE
+                      }
+                  }
+              }
+
+              private fun refresh() {
+                  val groups = listOf("Tất cả") + all.map { it.group }.distinct()
+                  chips.removeAllViews()
+                  for (g in groups) {
+                      val b = btn(g) {
+                          grp = g
+                          refresh()
+                      }
+                      if (g == grp) b.setBackgroundColor(Color.parseColor("#E5254B"))
+                      chips.addView(b)
+                  }
+                  shown = all.filter { (grp == "Tất cả" || it.group == grp) && (q.isEmpty() || it.name.lowercase().contains(q)) }
+                  val names = shown.map { it.name + (if (it.ref != null) "   🔒" else "") }
+                  lv.adapter = ArrayAdapter<String>(this, android.R.layout.simple_list_item_1, names)
+              }
+
+              private fun loadDialog() {
+                  val et = EditText(this)
+                  et.hint = "Dán link M3U hoặc nội dung M3U"
+                  et.minLines = 4
+                  et.gravity = Gravity.TOP
+                  AlertDialog.Builder(this)
+                      .setTitle("Nạp danh sách")
+                      .setView(et)
+                      .setPositiveButton("Nạp") { _, _ ->
+                          val t = et.text.toString().trim()
+                          if (t.startsWith("http") && !t.contains("\n")) fetch(t) else loadText(t)
+                      }
+                      .setNeutralButton("Chọn tệp") { _, _ ->
+                          val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
+                          i.addCategory(Intent.CATEGORY_OPENABLE)
+                          i.type = "*/*"
+                          startActivityForResult(i, 1)
+                      }
+                      .setNegativeButton("Hủy", null)
+                      .show()
+              }
+
+              private fun fetch(u: String) {
+                  toast("Đang tải...")
+                  Thread {
+                      try {
+                          val c = URL(u).openConnection() as HttpURLConnection
+                          c.connectTimeout = 15000
+                          c.readTimeout = 20000
+                          c.instanceFollowRedirects = true
+                          c.setRequestProperty("User-Agent", "Mozilla/5.0")
+                          val t = c.inputStream.bufferedReader().use { it.readText() }
+                          runOnUiThread { loadText(t) }
+                      } catch (e: Exception) {
+                          runOnUiThread { toast("Không tải được: " + e.message) }
+                      }
+                  }.start()
+              }
+
+              private fun loadText(t: String) {
+                  val l = parseM3u(t)
+                  if (l.isEmpty()) {
+                      toast("Không tìm thấy kênh hợp lệ")
+                      return
+                  }
+                  all = l
+                  grp = "Tất cả"
+                  getSharedPreferences("p", 0).edit().putString("m3u", t).apply()
+                  refresh()
+                  toast("Đã nạp " + l.size + " kênh")
+              }
+
+              private fun saveList() {
+                  val t = getSharedPreferences("p", 0).getString("m3u", "") ?: ""
+                  if (t.isEmpty()) { toast("Chưa có danh sách để lưu"); return }
+                  getSharedPreferences("p", 0).edit().putString("m3u_saved", t).apply()
+                  toast("Đã lưu danh sách")
+              }
+
+              private fun delList() {
+                  getSharedPreferences("p", 0).edit().remove("m3u").remove("m3u_saved").apply()
+                  all = emptyList()
+                  grp = "Tất cả"
+                  refresh()
+                  toast("Đã xóa danh sách")
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(rq: Int, rs: Int, d: Intent?) {
+                  super.onActivityResult(rq, rs, d)
+                  val u = d?.data
+                  if (rq == 1 && rs == RESULT_OK && u != null) {
+                      Thread {
+                          try {
+                              val t = contentResolver.openInputStream(u)!!.bufferedReader().use { it.readText() }
+                              runOnUiThread { loadText(t) }
+                          } catch (e: Exception) {
+                              runOnUiThread { toast("Không đọc được tệp") }
+                          }
+                      }.start()
+                  }
+              }
+
+              private fun immersive(on: Boolean) {
+                  val c = WindowCompat.getInsetsController(window, window.decorView)
+                  if (on) {
+                      c.hide(WindowInsetsCompat.Type.systemBars())
+                      c.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                  } else {
+                      c.show(WindowInsetsCompat.Type.systemBars())
+                  }
+              }
+
+              private fun release() {
+                  pv.player = null
+                  stopService(Intent(this, PlaybackService::class.java))
+              }
+
+              private fun updatePipParams() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      try {
+                          val ratio = if (pv.height > 0) Rational(pv.width, pv.height) else Rational(16, 9)
+                          val builder = PictureInPictureParams.Builder()
+                              .setAspectRatio(ratio)
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                              builder.setAutoEnterEnabled(true)
+                              builder.setSeamlessResizeEnabled(true)
+                          }
+                          setPictureInPictureParams(builder.build())
+                      } catch (e: Exception) {}
+                  }
+              }
+
+              private fun enterPip() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      try {
+                          updatePipParams()
+                          if (!isInPictureInPictureMode) {
+                              enterPictureInPictureMode(
+                                  PictureInPictureParams.Builder()
+                                      .setAspectRatio(Rational(16, 9))
+                                      .build()
+                              )
+                          }
+                      } catch (e: Exception) {}
+                  }
+              }
+
+              private fun play(i: Int) {
+                  if (i < 0 || i >= shown.size) return
+                  val c = shown[i]
+                  cur = i
+                  titleTv.text = c.name
+                  msgTv.visibility = View.GONE
+                  box.visibility = View.VISIBLE
+                  listBox.visibility = View.GONE
+                  immersive(true)
+
+                  val intent = Intent(this, PlaybackService::class.java)
+                  bindService(intent, conn, Context.BIND_AUTO_CREATE)
+
+                  val playIntent = Intent(this, PlaybackService::class.java).apply {
+                      action = PlaybackService.ACTION_PLAY
+                      putExtra(PlaybackService.EXTRA_NAME, c.name)
+                      putExtra(PlaybackService.EXTRA_URL, c.url)
+                      putExtra(PlaybackService.EXTRA_REF, c.ref)
+                      putExtra(PlaybackService.EXTRA_UA, c.ua)
+                      putExtra(PlaybackService.EXTRA_KEY, c.key)
+                  }
+                  startService(playIntent)
+
+                  box.postDelayed({
+                      PlaybackService.player?.let { pv.player = it }
+                      updatePipParams()
+                  }, 300)
+              }
+
+              private fun closePlayer() {
+                  PlaybackService.player?.let { it.pause() }
+                  box.visibility = View.GONE
+                  listBox.visibility = View.VISIBLE
+                  immersive(false)
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onBackPressed() {
+                  if (box.visibility == View.VISIBLE) closePlayer() else super.onBackPressed()
+              }
+
+              override fun onStop() {
+                  super.onStop()
+              }
+
+              override fun onUserLeaveHint() {
+                  super.onUserLeaveHint()
+                  if (box.visibility == View.VISIBLE) {
+                      enterPip()
+                  }
+              }
+
+              override fun onPictureInPictureModeChanged(
+                  isInPictureInPictureMode: Boolean,
+                  newConfig: Configuration?
+              ) {
+                  super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+                  if (isInPictureInPictureMode) {
+                      topBar.visibility = View.GONE
+                      msgTv.visibility = View.GONE
+                      pv.useController = false
+                  } else {
+                      topBar.visibility = View.VISIBLE
+                      pv.useController = true
+                  }
+              }
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  if (bound) {
+                      unbindService(conn)
+                      bound = false
+                  }
+              }
+          }
+          EOF
+
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: iptv-pro-apk
+          path: build/outputs/apk/debug/*.apk
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ github.run_number }}
+          name: IPTV PRO v${{ github.run_number }}
+          files: build/outputs/apk/debug/*.apk
